@@ -66,3 +66,19 @@ class SuggestionQualityTests(unittest.TestCase):
     def test_low_quality_project_match_has_no_suggestion(self):
         review = build_candidates([], ["abc"], [], {}, {}, {"different project":"mi000001 different project"}, {})
         self.assertEqual(review.iloc[0]["Suggested Value"], "")
+
+class DomainNormalizationTests(unittest.TestCase):
+    def test_project_code_and_punctuation_do_not_hide_match(self):
+        review = build_candidates([], ["smart b pillar gen 4"], [], {}, {},
+                                  {"legacy":"mi000048 smart b-pillar gen4"}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "mi000048 smart b-pillar gen4")
+
+    def test_decoprint_wording_normalizes(self):
+        review = build_candidates([], ["functionalised deco print gen 2"], [], {}, {},
+                                  {"legacy":"mi000123 functional decoprint gen2"}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "mi000123 functional decoprint gen2")
+
+    def test_value_absent_from_all_canonical_pools_stays_blank(self):
+        review = build_candidates([], ["completely new initiative"], [], {}, {},
+                                  {"legacy":"mi000123 unrelated project"}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "")
