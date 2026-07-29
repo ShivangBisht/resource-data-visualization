@@ -16,7 +16,7 @@ from pmo_app.comparison import (build_comparison_outputs, _unit_label, make_viz_
 from pmo_app.visuals import (prepare_project_graph_data, render_project_variance_plotly, render_allocation_actual_project_bifurcation_plotly, prepare_project_drilldown_table, prepare_resource_drilldown_table, get_resource_leave_summary, render_dd_allocation_actual_chart, _dd_display_name)
 from pmo_app.reporting import create_excel_output
 from pmo_app.schema import detect_workbook_schema, load_recognized_dataframe, recognition_table, validate_mapping_coverage
-from pmo_app.mapping_intelligence import (build_candidates, apply_approved_overlays, render_mapping_review, review_fingerprint, review_status, extract_relevant_values, enrich_candidates)
+from pmo_app.mapping_intelligence import (build_candidates, apply_approved_overlays, render_mapping_review, review_fingerprint, review_status, extract_relevant_values, enrich_candidates, validate_suggestion_provenance, build_updated_mapping_copy)
 
 st.set_page_config(page_title=APP_TITLE, page_icon="📊", layout="wide", initial_sidebar_state="collapsed")
 
@@ -138,6 +138,7 @@ with tab_upload:
                     resource_values, allocation_projects, tp_projects,
                     res_map_base, dept_map_base, alloc_prj_map_base, tp_prj_map_base,
                 ), evidence)
+                validate_suggestion_provenance(candidates, res_map_base, alloc_prj_map_base, tp_prj_map_base)
                 fingerprint = review_fingerprint(
                     alloc_file.getvalue(), tp_file.getvalue(), leave_file.getvalue(), map_file.getvalue(),
                     f"{month}|{int(reporting_year)}".encode("utf-8"),
@@ -147,7 +148,21 @@ with tab_upload:
                 mapping_review_ready, mapping_message = review_status(mapping_review)
                 if mapping_review_ready:
                     st.success("Files and mapping review ready")
+                    approved_count = int(mapping_review["Decision"].astype(str).eq("Approved").sum()) if not mapping_review.empty else 0
+                    if approved_count:
+                        updated_mapping, mapping_copy_audit = build_updated_mapping_copy(map_file.getvalue(), mapping_review)
+                        st.download_button(
+                            "Download updated master mapping copy",
+                            data=updated_mapping,
+                            file_name=f"mapping_master_updated_{month.lower()}_{int(reporting_year)}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key="download_updated_mapping_copy",
+                        )
+                    else:
+                        mapping_copy_audit = pd.DataFrame()
                 else:
+                    mapping_copy_audit = pd.DataFrame()
                     st.warning(mapping_message)
                 preflight = {
                     "res_map": res_map_base, "dept_map": dept_map_base,
@@ -155,6 +170,7 @@ with tab_upload:
                     "map_used": map_used, "res_df": res_df, "dept_df": dept_df,
                     "alloc_prj_df": alloc_prj_df, "tp_prj_df": tp_prj_df,
                     "raw_alloc": raw_alloc_pre, "raw_tp": raw_tp_pre, "raw_leave": raw_leave_pre,
+                    "mapping_copy_audit": mapping_copy_audit,
                 }
             with st.expander("Input details", expanded=bool(invalid)):
                 st.dataframe(recognition_table(recognition_results), use_container_width=True, hide_index=True)
@@ -216,6 +232,7 @@ with tab_upload:
                 "safety_validation": safety_validation,
                 "mapping_review": mapping_review.copy(),
                 "mapping_overlay_audit": mapping_overlay_audit.copy(),
+                "mapping_copy_audit": preflight.get("mapping_copy_audit", pd.DataFrame()).copy(),
             }
             st.session_state.issue_df_base = issue_df.copy()
             st.session_state.issue_df = issue_df
@@ -734,6 +751,7 @@ with tab_workbench:
             "Mapping_Validation": data["map_used"],
             "Mapping_Review_Decisions": data.get("mapping_review", pd.DataFrame()),
             "Mapping_Overlay_Audit": data.get("mapping_overlay_audit", pd.DataFrame()),
+            "Mapping_Copy_Audit": data.get("mapping_copy_audit", pd.DataFrame()),
         }
         final_book = create_excel_output(output_sheets, dept_project_pivot)
         st.download_button(

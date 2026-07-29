@@ -109,9 +109,30 @@ def build_candidates(resource_values=(), allocation_projects=(), tp_projects=(),
                      "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
                      "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})
 
-    cols = ["Mapping Type","Dataset","Raw Value","Suggested Value","Confidence %","Reason","Decision","Approved Value","Reviewer Note"]
+    for row in rows:
+        row["Suggestion Source"] = "Current uploaded master mapping" if row.get("Suggested Value") else "No reliable value in current uploaded master"
+    cols = ["Mapping Type","Dataset","Raw Value","Suggested Value","Confidence %","Reason","Suggestion Source","Decision","Approved Value","Reviewer Note"]
     return pd.DataFrame(rows, columns=cols).sort_values(["Mapping Type","Confidence %","Raw Value"], ascending=[True,False,True], ignore_index=True) if rows else pd.DataFrame(columns=cols)
 
+
+
+def validate_suggestion_provenance(review, resource_map, allocation_project_map, tp_project_map):
+    """Prove every nonblank suggestion exists in the current uploaded master maps."""
+    allowed_resources = {norm(v) for v in resource_map.values() if norm(v)}
+    allowed_projects = {norm(v) for v in allocation_project_map.values() if norm(v)} | {
+        norm(v.get("clean")) for v in tp_project_map.values() if norm(v.get("clean"))
+    }
+    violations = []
+    for _, row in review.iterrows() if isinstance(review, pd.DataFrame) else []:
+        suggestion = norm(row.get("Suggested Value"))
+        if not suggestion:
+            continue
+        allowed = allowed_resources if row.get("Mapping Type") == "Resource Alias" else allowed_projects
+        if suggestion not in allowed:
+            violations.append({"Mapping Type": row.get("Mapping Type"), "Raw Value": row.get("Raw Value"), "Suggested Value": suggestion})
+    if violations:
+        raise ValueError(f"Suggestion provenance failed: {violations}")
+    return True
 
 def _approved_value(row):
     manual = norm(row.get("Approved Value"))

@@ -9,7 +9,7 @@ from .engine import proposal_workbook
 
 REVIEW_COLUMNS = [
     "Mapping Type", "Dataset", "Raw Value", "Suggested Value", "Confidence %",
-    "Reason", "Source Evidence", "Allocation Hours", "Team Planner Hours",
+    "Reason", "Suggestion Source", "Source Evidence", "Allocation Hours", "Team Planner Hours",
     "Leave Hours", "Occurrence Count", "Candidate Reason",
     "Decision", "Approved Value", "Reviewer Note",
 ]
@@ -60,7 +60,7 @@ def render_mapping_review(candidates: pd.DataFrame, fingerprint: str):
         key="mapping_review_editor",
         disabled=["Mapping Type", "Dataset", "Raw Value", "Suggested Value", "Confidence %", "Reason",
                   "Source Evidence", "Allocation Hours", "Team Planner Hours", "Leave Hours",
-                  "Occurrence Count", "Candidate Reason"],
+                  "Occurrence Count", "Candidate Reason", "Suggestion Source"],
         column_config={
             "Decision": st.column_config.SelectboxColumn(
                 "Decision", options=["Pending", "Approved", "Rejected"], required=True
