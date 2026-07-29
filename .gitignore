@@ -1,0 +1,51 @@
+﻿# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Test and tool caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Logs and temporary files
+*.log
+logs/
+temp/
+tmp/
+
+# Generated reports and exports
+output/
+outputs/
+reports/
+exports/
+*.generated.xlsx
+
+# Uploaded monthly data
+input/
+inputs/
+uploads/
+monthly_data/
+
+# Office temporary files
+~$*.xlsx
+~$*.xls
+~$*.docx
+~$*.pptx
+
+# Local environment configuration
+.env
+.env.*
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
