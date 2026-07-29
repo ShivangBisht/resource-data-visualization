@@ -16,6 +16,7 @@ from pmo_app.comparison import (build_comparison_outputs, _unit_label, make_viz_
 from pmo_app.visuals import (prepare_project_graph_data, render_project_variance_plotly, render_allocation_actual_project_bifurcation_plotly, prepare_project_drilldown_table, prepare_resource_drilldown_table, get_resource_leave_summary, render_dd_allocation_actual_chart, _dd_display_name)
 from pmo_app.reporting import create_excel_output
 from pmo_app.schema import detect_workbook_schema, load_recognized_dataframe, recognition_table, validate_mapping_coverage
+from pmo_app.mapping_intelligence import (build_candidates, apply_approved_overlays, render_mapping_review, review_fingerprint, review_status, extract_relevant_values, enrich_candidates, validate_suggestion_provenance, build_updated_mapping_copy)
 
 st.set_page_config(page_title=APP_TITLE, page_icon="📊", layout="wide", initial_sidebar_state="collapsed")
 
@@ -104,6 +105,10 @@ with tab_upload:
     ready = alloc_file and tp_file and leave_file and map_file
     recognition_results = []
     recognition_error = None
+    mapping_review = pd.DataFrame()
+    mapping_review_ready = False
+    preflight = {}
+
     if ready:
         try:
             recognition_results = [
@@ -116,12 +121,62 @@ with tab_upload:
                 recognition_error = " | ".join(f"{r.dataset}: {', '.join(r.missing_required)}" for r in invalid)
                 st.error("Some input fields could not be identified. Open Input details below.")
             else:
-                st.success("Files ready")
+                res_map_base, dept_map_base, alloc_prj_map_base, tp_prj_map_base, map_used, res_df, dept_df, alloc_prj_df, tp_prj_df = _cached_load_maps(map_file.getvalue())
+                recognition_by_dataset = {r.dataset: r for r in recognition_results}
+                raw_alloc_pre = load_recognized_dataframe(alloc_file, recognition_by_dataset["Allocation"])
+                raw_tp_pre = load_recognized_dataframe(tp_file, recognition_by_dataset["Team Planner"])
+                raw_leave_pre = load_recognized_dataframe(leave_file, recognition_by_dataset["Leave"])
+
+                evidence = extract_relevant_values(
+                    raw_alloc_pre, raw_tp_pre, raw_leave_pre, month, int(reporting_year),
+                    int(working_days), set(st.session_state.holiday_dates), recalc_tp,
+                )
+                resource_values = evidence.loc[evidence["Mapping Type"].eq("Resource Alias"), "Raw Value"].tolist()
+                allocation_projects = evidence.loc[evidence["Mapping Type"].eq("Allocation Project"), "Raw Value"].tolist()
+                tp_projects = evidence.loc[evidence["Mapping Type"].eq("Team Planner Project"), "Raw Value"].tolist()
+                candidates = enrich_candidates(build_candidates(
+                    resource_values, allocation_projects, tp_projects,
+                    res_map_base, dept_map_base, alloc_prj_map_base, tp_prj_map_base,
+                ), evidence)
+                validate_suggestion_provenance(candidates, res_map_base, alloc_prj_map_base, tp_prj_map_base)
+                fingerprint = review_fingerprint(
+                    alloc_file.getvalue(), tp_file.getvalue(), leave_file.getvalue(), map_file.getvalue(),
+                    f"{month}|{int(reporting_year)}".encode("utf-8"),
+                )
+                with st.expander("Mapping review", expanded=not candidates.empty):
+                    mapping_review = render_mapping_review(candidates, fingerprint)
+                mapping_review_ready, mapping_message = review_status(mapping_review)
+                if mapping_review_ready:
+                    st.success("Files and mapping review ready")
+                    approved_count = int(mapping_review["Decision"].astype(str).eq("Approved").sum()) if not mapping_review.empty else 0
+                    if approved_count:
+                        updated_mapping, mapping_copy_audit = build_updated_mapping_copy(map_file.getvalue(), mapping_review)
+                        st.download_button(
+                            "Download updated master mapping copy",
+                            data=updated_mapping,
+                            file_name=f"mapping_master_updated_{month.lower()}_{int(reporting_year)}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key="download_updated_mapping_copy",
+                        )
+                    else:
+                        mapping_copy_audit = pd.DataFrame()
+                else:
+                    mapping_copy_audit = pd.DataFrame()
+                    st.warning(mapping_message)
+                preflight = {
+                    "res_map": res_map_base, "dept_map": dept_map_base,
+                    "alloc_prj_map": alloc_prj_map_base, "tp_prj_map": tp_prj_map_base,
+                    "map_used": map_used, "res_df": res_df, "dept_df": dept_df,
+                    "alloc_prj_df": alloc_prj_df, "tp_prj_df": tp_prj_df,
+                    "raw_alloc": raw_alloc_pre, "raw_tp": raw_tp_pre, "raw_leave": raw_leave_pre,
+                    "mapping_copy_audit": mapping_copy_audit,
+                }
             with st.expander("Input details", expanded=bool(invalid)):
                 st.dataframe(recognition_table(recognition_results), use_container_width=True, hide_index=True)
                 if invalid:
                     st.error(recognition_error)
-        except Exception as e:
+        except (ValueError, KeyError, TypeError) as e:
             recognition_error = str(e)
             st.error("The uploaded workbooks could not be validated. Open Input details below.")
             with st.expander("Input details", expanded=True):
@@ -130,15 +185,21 @@ with tab_upload:
         uploaded_count = sum(bool(x) for x in [alloc_file, tp_file, leave_file, map_file])
         st.caption(f"{uploaded_count} of 4 files uploaded")
 
-    proceed = st.button("Process data", type="primary", disabled=not ready or bool(recognition_error), use_container_width=True)
+    proceed = st.button(
+        "Process data", type="primary",
+        disabled=not ready or bool(recognition_error) or not mapping_review_ready,
+        use_container_width=True,
+    )
 
     if proceed:
         try:
-            res_map, dept_map, alloc_prj_map, tp_prj_map, map_used, res_df, dept_df, alloc_prj_df, tp_prj_df = _cached_load_maps(map_file.getvalue())
-            recognition_by_dataset = {r.dataset: r for r in recognition_results}
-            raw_alloc = load_recognized_dataframe(alloc_file, recognition_by_dataset["Allocation"])
-            raw_tp = load_recognized_dataframe(tp_file, recognition_by_dataset["Team Planner"])
-            raw_leave = load_recognized_dataframe(leave_file, recognition_by_dataset["Leave"])
+            res_map, dept_map, alloc_prj_map, tp_prj_map, mapping_overlay_audit = apply_approved_overlays(
+                mapping_review, preflight["res_map"], preflight["dept_map"],
+                preflight["alloc_prj_map"], preflight["tp_prj_map"],
+            )
+            map_used, res_df, dept_df = preflight["map_used"], preflight["res_df"], preflight["dept_df"]
+            alloc_prj_df, tp_prj_df = preflight["alloc_prj_df"], preflight["tp_prj_df"]
+            raw_alloc, raw_tp, raw_leave = preflight["raw_alloc"], preflight["raw_tp"], preflight["raw_leave"]
 
             alloc_clean, alloc_detail, alloc_issues, alloc_excl, alloc_summary = clean_allocation(raw_alloc, month, int(working_days), res_map, dept_map, alloc_prj_map)
             leave_clean, leave_summary, mgmt_leave, leave_pivot, leave_issues, leave_excl, leave_validation = clean_leave(raw_leave, month, int(reporting_year), res_map, dept_map, HOURS_PER_DAY)
@@ -169,6 +230,9 @@ with tab_upload:
                 "zero_hours_df": zero_hours_df,
                 "schema_recognition": recognition_table(recognition_results),
                 "safety_validation": safety_validation,
+                "mapping_review": mapping_review.copy(),
+                "mapping_overlay_audit": mapping_overlay_audit.copy(),
+                "mapping_copy_audit": preflight.get("mapping_copy_audit", pd.DataFrame()).copy(),
             }
             st.session_state.issue_df_base = issue_df.copy()
             st.session_state.issue_df = issue_df
@@ -685,12 +749,15 @@ with tab_workbench:
             "Management_Adjustment": data["mgmt_adjustment"],
             "TP_Removed_Date_Columns": data["removed_dates"],
             "Mapping_Validation": data["map_used"],
+            "Mapping_Review_Decisions": data.get("mapping_review", pd.DataFrame()),
+            "Mapping_Overlay_Audit": data.get("mapping_overlay_audit", pd.DataFrame()),
+            "Mapping_Copy_Audit": data.get("mapping_copy_audit", pd.DataFrame()),
         }
         final_book = create_excel_output(output_sheets, dept_project_pivot)
         st.download_button(
             "Download final report",
             data=final_book,
-            file_name=f"final_pmo_report_{month.lower()}_v27.xlsx",
+            file_name=f"resource_data_report_{month.lower()}_{int(reporting_year)}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     else:
