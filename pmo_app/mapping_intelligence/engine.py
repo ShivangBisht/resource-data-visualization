@@ -1,0 +1,124 @@
+"""Candidate generation and approved in-memory mapping overlays.
+
+This module never changes the uploaded master workbook and never applies fuzzy
+suggestions automatically. Only rows explicitly marked Approved are overlaid.
+"""
+from difflib import SequenceMatcher
+from io import BytesIO
+import re
+import pandas as pd
+
+from pmo_app.core import norm, clean_member_text
+
+DECISIONS = ("Pending", "Approved", "Rejected")
+
+
+def _tokens(value):
+    return set(re.findall(r"[a-z0-9]+", norm(value)))
+
+
+def _score(raw, candidate):
+    a, b = norm(raw), norm(candidate)
+    if not a or not b:
+        return 0.0, "no comparable text"
+    sequence = SequenceMatcher(None, a, b).ratio()
+    ta, tb = _tokens(a), _tokens(b)
+    token = len(ta & tb) / len(ta | tb) if ta | tb else 0.0
+    score = round((0.72 * sequence + 0.28 * token) * 100, 1)
+    reason = f"text {sequence * 100:.1f}%; token overlap {token * 100:.1f}%"
+    return score, reason
+
+
+def _best(raw, canonical_values):
+    ranked = []
+    for candidate in sorted({norm(x) for x in canonical_values if norm(x)}):
+        score, reason = _score(raw, candidate)
+        ranked.append((score, candidate, reason))
+    return max(ranked, default=(0.0, "", "no candidates"), key=lambda x: (x[0], x[1]))
+
+
+def build_candidates(resource_values=(), allocation_projects=(), tp_projects=(),
+                     resource_map=None, department_map=None,
+                     allocation_project_map=None, tp_project_map=None):
+    """Return unmapped values with non-binding suggestions and confidence."""
+    resource_map = resource_map or {}
+    department_map = department_map or {}
+    allocation_project_map = allocation_project_map or {}
+    tp_project_map = tp_project_map or {}
+    rows = []
+
+    resource_canonicals = set(resource_map.values()) | set(department_map.keys())
+    for raw in sorted({clean_member_text(x) for x in resource_values if clean_member_text(x)}):
+        if raw in resource_map or raw in department_map:
+            continue
+        score, suggestion, reason = _best(raw, resource_canonicals)
+        rows.append({"Mapping Type":"Resource Alias", "Dataset":"Cross-source", "Raw Value":raw,
+                     "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
+                     "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})
+
+    alloc_canonicals = set(allocation_project_map.values()) | {v.get("clean", "") for v in tp_project_map.values()}
+    for raw in sorted({norm(x) for x in allocation_projects if norm(x)}):
+        if raw in allocation_project_map:
+            continue
+        score, suggestion, reason = _best(raw, alloc_canonicals)
+        rows.append({"Mapping Type":"Allocation Project", "Dataset":"Allocation", "Raw Value":raw,
+                     "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
+                     "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})
+
+    tp_canonicals = {v.get("clean", "") for v in tp_project_map.values()} | set(allocation_project_map.values())
+    for raw in sorted({norm(x) for x in tp_projects if norm(x)}):
+        if raw in tp_project_map:
+            continue
+        score, suggestion, reason = _best(raw, tp_canonicals)
+        rows.append({"Mapping Type":"Team Planner Project", "Dataset":"Team Planner", "Raw Value":raw,
+                     "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
+                     "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})
+
+    cols = ["Mapping Type","Dataset","Raw Value","Suggested Value","Confidence %","Reason","Decision","Approved Value","Reviewer Note"]
+    return pd.DataFrame(rows, columns=cols).sort_values(["Mapping Type","Confidence %","Raw Value"], ascending=[True,False,True], ignore_index=True) if rows else pd.DataFrame(columns=cols)
+
+
+def _approved_value(row):
+    manual = norm(row.get("Approved Value"))
+    return manual or norm(row.get("Suggested Value"))
+
+
+def apply_approved_overlays(review, resource_map, department_map, allocation_project_map, tp_project_map):
+    """Copy maps and apply only explicit Approved decisions in memory."""
+    res, dept = dict(resource_map), dict(department_map)
+    alloc, tp = dict(allocation_project_map), {k:dict(v) for k,v in tp_project_map.items()}
+    audit = []
+    if review is None or review.empty:
+        return res, dept, alloc, tp, pd.DataFrame()
+    canonical_bu = {norm(v.get("clean")): str(v.get("bu", "")).strip() for v in tp.values() if norm(v.get("clean"))}
+    for _, row in review.iterrows():
+        if str(row.get("Decision", "")).strip() != "Approved":
+            continue
+        raw, value, kind = norm(row.get("Raw Value")), _approved_value(row), str(row.get("Mapping Type", ""))
+        if not raw or not value:
+            continue
+        if kind == "Resource Alias":
+            if value not in dept:
+                raise ValueError(f"Approved resource '{value}' has no department mapping.")
+            res[clean_member_text(raw)] = value
+        elif kind == "Allocation Project":
+            alloc[raw] = value
+        elif kind == "Team Planner Project":
+            tp[raw] = {"project":raw, "clean":value, "bu":canonical_bu.get(value, "")}
+        else:
+            raise ValueError(f"Unsupported mapping type: {kind}")
+        audit.append({"Mapping Type":kind,"Raw Value":raw,"Applied Value":value,
+                      "Confidence %":row.get("Confidence %"),"Reviewer Note":row.get("Reviewer Note", "")})
+    return res, dept, alloc, tp, pd.DataFrame(audit)
+
+
+def proposal_workbook(review):
+    """Export decisions as a separate proposal; never mutates the master mapping."""
+    output = BytesIO()
+    frame = review.copy() if isinstance(review, pd.DataFrame) else pd.DataFrame()
+    approved = frame[frame.get("Decision", pd.Series(index=frame.index, dtype=str)).astype(str).eq("Approved")].copy() if not frame.empty else frame
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        frame.to_excel(writer, index=False, sheet_name="All_Decisions")
+        approved.to_excel(writer, index=False, sheet_name="Approved_Proposal")
+    output.seek(0)
+    return output
