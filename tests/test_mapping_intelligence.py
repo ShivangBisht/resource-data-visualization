@@ -29,3 +29,16 @@ class MappingIntelligenceTests(unittest.TestCase):
         self.assertGreater(len(proposal_workbook(review).getvalue()),1000)
 
 if __name__ == '__main__': unittest.main()
+
+class MappingReviewStatusTests(unittest.TestCase):
+    def test_pending_blocks_processing(self):
+        from pmo_app.mapping_intelligence.ui import review_status
+        frame = pd.DataFrame([{"Decision":"Pending","Suggested Value":"x","Approved Value":""}])
+        ready, message = review_status(frame)
+        self.assertFalse(ready); self.assertIn("pending", message.lower())
+
+    def test_rejected_is_resolved(self):
+        from pmo_app.mapping_intelligence.ui import review_status
+        frame = pd.DataFrame([{"Decision":"Rejected","Suggested Value":"x","Approved Value":""}])
+        ready, _ = review_status(frame)
+        self.assertTrue(ready)
