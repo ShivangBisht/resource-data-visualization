@@ -1,6 +1,6 @@
 """Application constants and supported labels."""
 
-APP_VERSION = "30.0.0-dev2"
+APP_VERSION = "30.0.0-dev3"
 APP_TITLE = "Resource Data Visualization"
 
 HOURS_PER_DAY = 8

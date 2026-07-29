@@ -11,6 +11,10 @@ import pandas as pd
 from pmo_app.core import norm, clean_member_text
 
 DECISIONS = ("Pending", "Approved", "Rejected")
+RESOURCE_SUGGESTION_MIN = 85.0
+PROJECT_SUGGESTION_MIN = 72.0
+RESOURCE_SENTINELS = {"", "cf", "total", "grand total", "new resource", "resource", "management total"}
+PROJECT_SENTINELS = {"", "cf", "total", "grand total", "project", "all projects"}
 
 
 def _tokens(value):
@@ -22,19 +26,30 @@ def _score(raw, candidate):
     if not a or not b:
         return 0.0, "no comparable text"
     sequence = SequenceMatcher(None, a, b).ratio()
-    ta, tb = _tokens(a), _tokens(b)
-    token = len(ta & tb) / len(ta | tb) if ta | tb else 0.0
-    score = round((0.72 * sequence + 0.28 * token) * 100, 1)
-    reason = f"text {sequence * 100:.1f}%; token overlap {token * 100:.1f}%"
+    ta, tb = sorted(_tokens(a)), sorted(_tokens(b))
+    # Fuzzy token alignment rewards spelling mistakes in the same name while
+    # avoiding the previous shared-surname bias.
+    if ta and tb:
+        forward = [max(SequenceMatcher(None, x, y).ratio() for y in tb) for x in ta]
+        backward = [max(SequenceMatcher(None, y, x).ratio() for x in ta) for y in tb]
+        token_similarity = (sum(forward) / len(forward) + sum(backward) / len(backward)) / 2
+    else:
+        token_similarity = 0.0
+    score = round((0.72 * sequence + 0.28 * token_similarity) * 100, 1)
+    reason = f"text {sequence * 100:.1f}%; token similarity {token_similarity * 100:.1f}%"
     return score, reason
 
 
-def _best(raw, canonical_values):
+def _best(raw, canonical_values, minimum_score):
+    """Return a suggestion only when it clears the mapping-type threshold."""
     ranked = []
     for candidate in sorted({norm(x) for x in canonical_values if norm(x)}):
         score, reason = _score(raw, candidate)
         ranked.append((score, candidate, reason))
-    return max(ranked, default=(0.0, "", "no candidates"), key=lambda x: (x[0], x[1]))
+    best = max(ranked, default=(0.0, "", "no candidates"), key=lambda x: (x[0], x[1]))
+    if best[0] < minimum_score:
+        return best[0], "", f"no reliable suggestion; best score {best[0]:.1f}% below {minimum_score:.0f}% threshold"
+    return best
 
 
 def build_candidates(resource_values=(), allocation_projects=(), tp_projects=(),
@@ -49,27 +64,27 @@ def build_candidates(resource_values=(), allocation_projects=(), tp_projects=(),
 
     resource_canonicals = set(resource_map.values()) | set(department_map.keys())
     for raw in sorted({clean_member_text(x) for x in resource_values if clean_member_text(x)}):
-        if raw in resource_map or raw in department_map:
+        if raw in RESOURCE_SENTINELS or raw in resource_map or raw in department_map:
             continue
-        score, suggestion, reason = _best(raw, resource_canonicals)
+        score, suggestion, reason = _best(raw, resource_canonicals, RESOURCE_SUGGESTION_MIN)
         rows.append({"Mapping Type":"Resource Alias", "Dataset":"Cross-source", "Raw Value":raw,
                      "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
                      "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})
 
     alloc_canonicals = set(allocation_project_map.values()) | {v.get("clean", "") for v in tp_project_map.values()}
     for raw in sorted({norm(x) for x in allocation_projects if norm(x)}):
-        if raw in allocation_project_map:
+        if raw in PROJECT_SENTINELS or raw in allocation_project_map:
             continue
-        score, suggestion, reason = _best(raw, alloc_canonicals)
+        score, suggestion, reason = _best(raw, alloc_canonicals, PROJECT_SUGGESTION_MIN)
         rows.append({"Mapping Type":"Allocation Project", "Dataset":"Allocation", "Raw Value":raw,
                      "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
                      "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})
 
     tp_canonicals = {v.get("clean", "") for v in tp_project_map.values()} | set(allocation_project_map.values())
     for raw in sorted({norm(x) for x in tp_projects if norm(x)}):
-        if raw in tp_project_map:
+        if raw in PROJECT_SENTINELS or raw in tp_project_map:
             continue
-        score, suggestion, reason = _best(raw, tp_canonicals)
+        score, suggestion, reason = _best(raw, tp_canonicals, PROJECT_SUGGESTION_MIN)
         rows.append({"Mapping Type":"Team Planner Project", "Dataset":"Team Planner", "Raw Value":raw,
                      "Suggested Value":suggestion, "Confidence %":score, "Reason":reason,
                      "Decision":"Pending", "Approved Value":"", "Reviewer Note":""})

@@ -42,3 +42,27 @@ class MappingReviewStatusTests(unittest.TestCase):
         frame = pd.DataFrame([{"Decision":"Rejected","Suggested Value":"x","Approved Value":""}])
         ready, _ = review_status(frame)
         self.assertTrue(ready)
+
+
+class SuggestionQualityTests(unittest.TestCase):
+    def test_low_quality_resource_match_has_no_suggestion(self):
+        review = build_candidates(["Jitendra Kumar"], [], [], {"inder kumar":"inder kumar"}, {"inder kumar":"SW"}, {}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "")
+        self.assertIn("no reliable suggestion", review.iloc[0]["Reason"])
+
+    def test_shared_surname_is_not_enough(self):
+        review = build_candidates(["Riya Sharma"], [], [], {"saurabh sharma":"saurabh sharma"}, {"saurabh sharma":"SW"}, {}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "")
+
+    def test_close_typo_can_be_suggested(self):
+        review = build_candidates(["John Smth"], [], [], {"john smith":"john smith"}, {"john smith":"SW"}, {}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "john smith")
+        self.assertGreaterEqual(float(review.iloc[0]["Confidence %"]), 85.0)
+
+    def test_summary_and_placeholder_rows_are_ignored(self):
+        review = build_candidates(["CF", "Total", "New Resource"], ["CF", "Grand Total"], [], {}, {}, {}, {})
+        self.assertTrue(review.empty)
+
+    def test_low_quality_project_match_has_no_suggestion(self):
+        review = build_candidates([], ["abc"], [], {}, {}, {"different project":"mi000001 different project"}, {})
+        self.assertEqual(review.iloc[0]["Suggested Value"], "")
