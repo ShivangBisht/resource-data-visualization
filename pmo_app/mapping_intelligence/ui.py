@@ -9,7 +9,9 @@ from .engine import proposal_workbook
 
 REVIEW_COLUMNS = [
     "Mapping Type", "Dataset", "Raw Value", "Suggested Value", "Confidence %",
-    "Reason", "Decision", "Approved Value", "Reviewer Note",
+    "Reason", "Source Evidence", "Allocation Hours", "Team Planner Hours",
+    "Leave Hours", "Occurrence Count", "Candidate Reason",
+    "Decision", "Approved Value", "Reviewer Note",
 ]
 
 
@@ -51,12 +53,14 @@ def render_mapping_review(candidates: pd.DataFrame, fingerprint: str):
         "Approved Value may be used to replace the suggestion. The master workbook is never overwritten."
     )
     edited = st.data_editor(
-        review[REVIEW_COLUMNS],
+        review[[column for column in REVIEW_COLUMNS if column in review.columns]],
         use_container_width=True,
         hide_index=True,
         num_rows="fixed",
         key="mapping_review_editor",
-        disabled=["Mapping Type", "Dataset", "Raw Value", "Suggested Value", "Confidence %", "Reason"],
+        disabled=["Mapping Type", "Dataset", "Raw Value", "Suggested Value", "Confidence %", "Reason",
+                  "Source Evidence", "Allocation Hours", "Team Planner Hours", "Leave Hours",
+                  "Occurrence Count", "Candidate Reason"],
         column_config={
             "Decision": st.column_config.SelectboxColumn(
                 "Decision", options=["Pending", "Approved", "Rejected"], required=True

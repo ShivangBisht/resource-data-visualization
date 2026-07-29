@@ -16,7 +16,7 @@ from pmo_app.comparison import (build_comparison_outputs, _unit_label, make_viz_
 from pmo_app.visuals import (prepare_project_graph_data, render_project_variance_plotly, render_allocation_actual_project_bifurcation_plotly, prepare_project_drilldown_table, prepare_resource_drilldown_table, get_resource_leave_summary, render_dd_allocation_actual_chart, _dd_display_name)
 from pmo_app.reporting import create_excel_output
 from pmo_app.schema import detect_workbook_schema, load_recognized_dataframe, recognition_table, validate_mapping_coverage
-from pmo_app.mapping_intelligence import (build_candidates, apply_approved_overlays, render_mapping_review, review_fingerprint, review_status)
+from pmo_app.mapping_intelligence import (build_candidates, apply_approved_overlays, render_mapping_review, review_fingerprint, review_status, extract_relevant_values, enrich_candidates)
 
 st.set_page_config(page_title=APP_TITLE, page_icon="📊", layout="wide", initial_sidebar_state="collapsed")
 
@@ -127,16 +127,17 @@ with tab_upload:
                 raw_tp_pre = load_recognized_dataframe(tp_file, recognition_by_dataset["Team Planner"])
                 raw_leave_pre = load_recognized_dataframe(leave_file, recognition_by_dataset["Leave"])
 
-                resource_values = []
-                for frame, column in [(raw_alloc_pre, "Resource"), (raw_tp_pre, "Member"), (raw_leave_pre, "EMPLOYEE NAME")]:
-                    if column in frame.columns:
-                        resource_values.extend(frame[column].dropna().tolist())
-                allocation_projects = raw_alloc_pre["Project Name"].dropna().tolist() if "Project Name" in raw_alloc_pre.columns else []
-                tp_projects = raw_tp_pre["Project"].dropna().tolist() if "Project" in raw_tp_pre.columns else []
-                candidates = build_candidates(
+                evidence = extract_relevant_values(
+                    raw_alloc_pre, raw_tp_pre, raw_leave_pre, month, int(reporting_year),
+                    int(working_days), set(st.session_state.holiday_dates), recalc_tp,
+                )
+                resource_values = evidence.loc[evidence["Mapping Type"].eq("Resource Alias"), "Raw Value"].tolist()
+                allocation_projects = evidence.loc[evidence["Mapping Type"].eq("Allocation Project"), "Raw Value"].tolist()
+                tp_projects = evidence.loc[evidence["Mapping Type"].eq("Team Planner Project"), "Raw Value"].tolist()
+                candidates = enrich_candidates(build_candidates(
                     resource_values, allocation_projects, tp_projects,
                     res_map_base, dept_map_base, alloc_prj_map_base, tp_prj_map_base,
-                )
+                ), evidence)
                 fingerprint = review_fingerprint(
                     alloc_file.getvalue(), tp_file.getvalue(), leave_file.getvalue(), map_file.getvalue(),
                     f"{month}|{int(reporting_year)}".encode("utf-8"),
