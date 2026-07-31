@@ -1,6 +1,6 @@
 """Zero-hours review and open-issue verification workflow."""
 import pandas as pd
-from .config import MANAGEMENT_ALIASES, REMOVE_REASON_OPTIONS, HOURS_PER_DAY
+from .config import REMOVE_REASON_OPTIONS, HOURS_PER_DAY
 from .core import norm, clean_member_text, parse_hours
 
 
@@ -12,8 +12,13 @@ def create_initial_issues(tp_clean, leave_summary, month, working_days, toleranc
         tp_sum = pd.DataFrame(columns=["Resource", "Department", "Actual Filled Hours"])
     else:
         tp["Time spent"] = pd.to_numeric(tp["Time spent"], errors="coerce").fillna(0)
-        tp_sum = tp.groupby(["Member", "Department"], as_index=False).agg(Actual_Filled_Hours=("Time spent", "sum"))
-        tp_sum = tp_sum.rename(columns={"Member": "Resource", "Actual_Filled_Hours": "Actual Filled Hours"})
+        if "Processing Rule" not in tp.columns:
+            tp["Processing Rule"] = "STANDARD"
+        tp_sum = tp.groupby(["Member", "Department"], as_index=False).agg(
+            Actual_Filled_Hours=("Time spent", "sum"),
+            Processing_Rule=("Processing Rule", lambda values: "MANAGEMENT" if any(str(v).upper() == "MANAGEMENT" for v in values) else "STANDARD"),
+        )
+        tp_sum = tp_sum.rename(columns={"Member": "Resource", "Actual_Filled_Hours": "Actual Filled Hours", "Processing_Rule": "Processing Rule"})
         tp_sum["Resource"] = tp_sum["Resource"].astype(str).str.strip().str.lower()
         tp_sum["Department"] = tp_sum["Department"].astype(str).str.strip()
 
@@ -38,9 +43,11 @@ def create_initial_issues(tp_clean, leave_summary, month, working_days, toleranc
     base["Required Hours"] = working_days * HOURS_PER_DAY
     base["Expected Hours"] = (base["Required Hours"] - base["Leave_Hours"]).clip(lower=0)
 
-    # Management is not a single 168-hour resource.
-    mgmt_mask = base["Resource"].astype(str).str.lower().eq("management")
-    base.loc[mgmt_mask, "Expected Hours"] = base.loc[mgmt_mask, "Actual Filled Hours"]
+    # Special-rule resources are generated from allocation less leave and are already verified.
+    if "Processing Rule" not in base.columns:
+        base["Processing Rule"] = "STANDARD"
+    special_mask = base["Processing Rule"].astype(str).str.upper().eq("MANAGEMENT")
+    base.loc[special_mask, "Expected Hours"] = base.loc[special_mask, "Actual Filled Hours"]
 
     base["Difference"] = base["Actual Filled Hours"] - base["Expected Hours"]
     base["Accept Without Adjustment"] = False
@@ -60,8 +67,10 @@ def recalc_issue_table(df, tolerance):
     for c in num_cols:
         out[c] = pd.to_numeric(out.get(c, 0), errors="coerce").fillna(0)
     out["Expected Hours"] = (out["Required Hours"] - out["Leave_Hours"]).clip(lower=0)
-    mgmt_mask = out["Resource"].astype(str).str.lower().eq("management")
-    out.loc[mgmt_mask, "Expected Hours"] = out.loc[mgmt_mask, "Actual Filled Hours"]
+    if "Processing Rule" not in out.columns:
+        out["Processing Rule"] = "STANDARD"
+    special_mask = out["Processing Rule"].astype(str).str.upper().eq("MANAGEMENT")
+    out.loc[special_mask, "Expected Hours"] = out.loc[special_mask, "Actual Filled Hours"]
     out["Difference"] = out["Actual Filled Hours"] - out["Expected Hours"]
     out["Adjustment Total"] = out["Adj Hours 1"] + out["Adj Hours 2"] + out["Adj Hours 3"]
     out["Remaining Difference"] = out["Difference"] + out["Adjustment Total"]
@@ -69,8 +78,8 @@ def recalc_issue_table(df, tolerance):
     def status(row):
         if bool(row.get("Remove From Comparison", False)):
             return "Removed From Comparison"
-        if str(row["Resource"]).lower() == "management":
-            return "Management Allocation Adjusted"
+        if str(row.get("Processing Rule", "STANDARD")).upper() == "MANAGEMENT":
+            return "Special Rule Allocation Adjusted"
         if bool(row.get("Accept Without Adjustment", False)):
             return "Accepted Without Adjustment"
         if abs(row["Remaining Difference"]) <= tolerance:
@@ -80,7 +89,7 @@ def recalc_issue_table(df, tolerance):
         return "Open - Short" if row["Remaining Difference"] < 0 else "Open - Excess"
 
     out["Status"] = out.apply(status, axis=1)
-    out["Open"] = ~out["Status"].isin(["Resolved", "Accepted Without Adjustment", "Management Allocation Adjusted", "Removed From Comparison"])
+    out["Open"] = ~out["Status"].isin(["Resolved", "Accepted Without Adjustment", "Special Rule Allocation Adjusted", "Removed From Comparison"])
     return out
 
 
@@ -94,7 +103,7 @@ def build_manual_project_adjustments(issue_df, month):
     rows = []
     resolved = issue_df[~issue_df["Open"]].copy() if not issue_df.empty else pd.DataFrame()
     for _, r in resolved.iterrows():
-        if str(r["Resource"]).lower() == "management" or bool(r.get("Accept Without Adjustment", False)) or bool(r.get("Remove From Comparison", False)):
+        if str(r.get("Processing Rule", "STANDARD")).upper() == "MANAGEMENT" or bool(r.get("Accept Without Adjustment", False)) or bool(r.get("Remove From Comparison", False)):
             continue
         for idx in [1, 2, 3]:
             project = str(r.get(f"Adj Project {idx}", "")).strip()
@@ -139,7 +148,9 @@ def final_leave_summary_from_issues(issue_df, original_leave_summary):
     return out
 
 
-def build_zero_hours_review(raw_tp, month, res_map, dept_map, alloc_clean, leave_summary, working_days):
+def build_zero_hours_review(raw_tp, month, res_map, dept_map, alloc_clean, leave_summary, working_days, processing_rules=None):
+    processing_rules = processing_rules or {}
+    special_resources = {r for r, rule in processing_rules.items() if str(rule).upper() == "MANAGEMENT"}
     cols = ["Month", "Raw Member", "Clean Member", "Department", "TP Hours", "Allocation Hours", "Leave Hours", "Expected Hours", "System Category", "Action", "Why / Reason", "Remarks", "Source Excel Row"]
     rows = []
     if raw_tp is None or raw_tp.empty:
@@ -171,13 +182,13 @@ def build_zero_hours_review(raw_tp, month, res_map, dept_map, alloc_clean, leave
     for idx, r in zero.iterrows():
         cm = str(r["__clean"]).lower().strip()
         raw = r["__raw"]
-        dept = "CF" if cm == "management" else dept_map.get(cm, "UNMAPPED DEPARTMENT")
+        if cm in special_resources:
+            continue
+        dept = dept_map.get(cm, "UNMAPPED DEPARTMENT")
         ah = float(alloc[alloc["Resource"].eq(cm)]["Allocation Hours"].sum()) if not alloc.empty else 0.0
         lh = float(lvsum[lvsum["Resource"].eq(cm)]["Leave Hours"].sum()) if not lvsum.empty else 0.0
         exp = max(float(working_days) * HOURS_PER_DAY - lh, 0)
-        if cm == "management" or cm in MANAGEMENT_ALIASES or r["__clean_raw"] in MANAGEMENT_ALIASES:
-            cat, action, reason = "Management", "Remove from comparison", "Management member"
-        elif ah <= 0:
+        if ah <= 0:
             cat, action, reason = "Not Applicable - No allocation", "Remove from comparison", "No resource allocation"
         else:
             cat, action, reason = "Allocated but zero TP hours", "Keep for comparison", "Needs follow-up"
@@ -210,7 +221,7 @@ def add_kept_zero_hours_to_issue_table(issue_df, zero_df, month, working_days, t
         resource = str(r.get("Clean Member", "")).lower().strip()
         dept = str(r.get("Department", "UNMAPPED DEPARTMENT")).strip()
         key = resource + "|" + dept.upper()
-        if not resource or key in existing or resource == "management":
+        if not resource or key in existing:
             continue
         leave_hours = pd.to_numeric(r.get("Leave Hours", 0), errors="coerce")
         leave_hours = 0 if pd.isna(leave_hours) else float(leave_hours)
@@ -243,15 +254,13 @@ def add_kept_zero_hours_to_issue_table(issue_df, zero_df, month, working_days, t
 
 
 def filter_comparison_inputs_by_zero_hours(alloc_clean, tp_final, zero_df):
-    # Remove only non-management resources explicitly marked Remove from comparison.
-    # Generated management rows remain protected.
+    # Remove resources explicitly marked Remove from comparison.
     if zero_df is None or zero_df.empty:
         return alloc_clean, tp_final
     _, removed = split_zero_hours(zero_df)
     if removed.empty:
         return alloc_clean, tp_final
     remove_resources = set(removed["Clean Member"].astype(str).str.lower().str.strip())
-    remove_resources.discard("management")
     if not remove_resources:
         return alloc_clean, tp_final
     alloc_out = alloc_clean.copy()

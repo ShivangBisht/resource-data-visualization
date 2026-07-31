@@ -2,7 +2,7 @@
 from datetime import datetime
 from difflib import get_close_matches
 import pandas as pd
-from .config import MANAGEMENT_ALIASES, HOURS_PER_DAY, MANAGEMENT_RESOURCE, MANAGEMENT_DEPARTMENT, UNMAPPED_PROJECT, UNMAPPED_DEPARTMENT
+from .config import HOURS_PER_DAY, UNMAPPED_PROJECT, UNMAPPED_DEPARTMENT
 from .core import norm, clean_member_text, parse_hours, find_col, date_label, graph_name_from_project
 from .excel_io import safe_read_excel
 
@@ -72,7 +72,6 @@ def find_leave_header(raw0):
 def map_leave_name(raw_name, res_map, dept_map):
     """Map exact aliases only; fuzzy candidates require review."""
     name = clean_member_text(raw_name)
-    if name in MANAGEMENT_ALIASES: return MANAGEMENT_RESOURCE, "management_alias", ""
     if name in res_map: return res_map[name], "resource_map", ""
     if name in dept_map: return name, "department_exact", ""
     match = get_close_matches(name, sorted(set(dept_map) | set(res_map.values())), n=1, cutoff=0.88)
@@ -102,7 +101,7 @@ def clean_leave(raw, month, reporting_year, res_map, dept_map, leave_hours_per_d
             excluded.append({"Excel Row": i + 2, "Raw Name": raw_name, "Status": status, "Reason": "OD excluded / manual"}); continue
         if "HALF" in status or "0.5" in status:
             excluded.append({"Excel Row": i + 2, "Raw Name": raw_name, "Status": status, "Reason": "Half-day excluded / manual"}); continue
-        department = MANAGEMENT_DEPARTMENT if resource == MANAGEMENT_RESOURCE else dept_map.get(resource, "")
+        department = dept_map.get(resource, "")
         rows.append({"Month": month, "Reporting Year": int(reporting_year), "ENTRY DATE": pd.to_datetime(r["__date"]).strftime("%d-%b-%Y"),
                      "Employee Code": r.get(code_col) if code_col else "", "name": resource, "Raw Employee Name": norm(raw_name),
                      "department": department or UNMAPPED_DEPARTMENT, "STATUS": status, "Leave Days": 1, "Leave Hours": HOURS_PER_DAY,
@@ -116,14 +115,16 @@ def clean_leave(raw, month, reporting_year, res_map, dept_map, leave_hours_per_d
     pivot=summary[["name","Leave_Days"]].rename(columns={"name":"Row Labels","Leave_Days":"Count of STATUS"}) if not summary.empty else pd.DataFrame()
     if not pivot.empty:
         pivot=pivot.sort_values("Row Labels"); pivot=pd.concat([pivot,pd.DataFrame([{"Row Labels":"Grand Total","Count of STATUS":pivot["Count of STATUS"].sum()}])],ignore_index=True)
-    mgmt=summary[summary["department"].astype(str).str.upper()==MANAGEMENT_DEPARTMENT].copy() if not summary.empty else pd.DataFrame()
+    mgmt=pd.DataFrame()
     validation=pd.DataFrame([{"Check":"Reporting period","Value":f"{month}-{reporting_year}"},{"Check":"Cleaned leave rows","Value":len(clean)},
       {"Check":"Total leave days","Value":int(clean["Leave Days"].sum()) if not clean.empty else 0},{"Check":"Total leave hours","Value":int(clean["Leave Hours"].sum()) if not clean.empty else 0},
       {"Check":"Management leave days","Value":int(mgmt["Leave_Days"].sum()) if not mgmt.empty else 0},{"Check":"Leave rule","Value":f"1 full leave row = {HOURS_PER_DAY} hours; OD and half-day excluded/manual"}])
     return clean,summary,mgmt,pivot,issues,excluded,validation
 
 
-def clean_tp(raw, month, reporting_year, alloc_clean, leave_summary, res_map, dept_map, tp_project_map, holidays, recalc):
+def clean_tp(raw, month, reporting_year, alloc_clean, leave_summary, res_map, dept_map, tp_project_map, holidays, recalc, processing_rules=None):
+    processing_rules = processing_rules or {}
+    special_resources = {resource for resource, rule in processing_rules.items() if str(rule).upper() == "MANAGEMENT"}
     kept, rem_weekend, rem_holiday, all_dates = [], [], [], []
     for c in raw.columns:
         dl = date_label(c)
@@ -149,8 +150,8 @@ def clean_tp(raw, month, reporting_year, alloc_clean, leave_summary, res_map, de
         hours = kept_total if recalc else original_hours
         member = res_map.get(raw_member, raw_member)
 
-        if raw_member in MANAGEMENT_ALIASES or member == "management":
-            excluded.append({"Excel Row": i + 2, "Raw Member": r.get("Member"), "Raw Project": r.get("Project"), "Original Time spent": original_hours, "Adjusted Time spent": hours, "Reason": "Raw management excluded; added as management from allocation after leave adjustment"})
+        if member in special_resources:
+            excluded.append({"Excel Row": i + 2, "Raw Member": r.get("Member"), "Clean Member": member, "Department": dept_map.get(member, "UNMAPPED DEPARTMENT"), "Raw Project": r.get("Project"), "Original Time spent": original_hours, "Adjusted Time spent": hours, "Processing Rule": "MANAGEMENT", "Reason": "Raw Team Planner excluded; actual generated from individual allocation after individual leave adjustment"})
             continue
         if not raw_member or not raw_project or raw_project == "no project" or abs(hours) < 1e-12:
             excluded.append({"Excel Row": i + 2, "Raw Member": r.get("Member"), "Raw Project": r.get("Project"), "Original Time spent": original_hours, "Adjusted Time spent": hours, "Reason": "Blank/member total/no project/zero adjusted hours"})
@@ -173,6 +174,7 @@ def clean_tp(raw, month, reporting_year, alloc_clean, leave_summary, res_map, de
             "Removed Nonworking Hours": round(original_hours - kept_total, 2),
             "Key": member.upper() + "|" + clean_project.upper() + "|" + (department or "UNMAPPED DEPARTMENT").upper(),
             "Source": "Raw Team Planner",
+            "Processing Rule": "STANDARD",
         }
         for c in kept:
             row[c] = parse_hours(r.get(c))
@@ -180,52 +182,74 @@ def clean_tp(raw, month, reporting_year, alloc_clean, leave_summary, res_map, de
         if clean_project == "UNMAPPED PROJECT" or not department:
             issues.append({"Excel Row": i + 2, "Raw Member": r.get("Member"), "Clean Member": member, "Raw Project": r.get("Project"), "Cleaned Project Names": clean_project, "Department": department})
 
-    # Add management rows from allocation after management leave adjustment.
-    mgmt_alloc = alloc_clean[(alloc_clean["Resource"].astype(str).str.lower() == "management") & (alloc_clean["Department"].astype(str).str.upper() == "CF")]
-    mgmt_adjustment = pd.DataFrame()
-    total_mgmt_leave_hours = 0.0
-    if leave_summary is not None and not leave_summary.empty:
-        total_mgmt_leave_hours = float(leave_summary[leave_summary["name"].astype(str).str.lower().eq("management")]["Leave_Hours"].sum())
-    if not mgmt_alloc.empty:
-        mgmt_group = mgmt_alloc.groupby(["Project", "Cleaned Project Names", "Department"], as_index=False).agg({"Hours": "sum", "FTE": "sum"})
-        total_alloc_hours = float(mgmt_group["Hours"].sum())
-        adjusted_total = max(total_alloc_hours - total_mgmt_leave_hours, 0)
-        factor = adjusted_total / total_alloc_hours if total_alloc_hours else 0
-        mgmt_group["Original Management Hours"] = mgmt_group["Hours"].round(2)
-        mgmt_group["Management Leave Hours Total"] = round(total_mgmt_leave_hours, 2)
-        mgmt_group["Adjustment Factor"] = factor
-        mgmt_group["Adjusted Management Hours"] = (mgmt_group["Hours"] * factor).round(2)
-        mgmt_adjustment = mgmt_group.copy()
-        for _, r in mgmt_group.iterrows():
-            clean_project = norm(r["Cleaned Project Names"])
-            hours = float(r["Adjusted Management Hours"])
-            department = str(r["Department"])
-            if abs(hours) < 1e-12:
+    # Generate actual hours separately for every resource with MANAGEMENT processing rule.
+    special_adjustment_rows = []
+    total_special_leave_hours = 0.0
+    for special_resource in sorted(special_resources):
+        resource_alloc = alloc_clean[alloc_clean["Resource"].astype(str).str.lower().str.strip().eq(special_resource)].copy()
+        resource_department = dept_map.get(special_resource, "UNMAPPED DEPARTMENT")
+        resource_leave_hours = 0.0
+        if leave_summary is not None and not leave_summary.empty:
+            leave_mask = leave_summary["name"].astype(str).str.lower().str.strip().eq(special_resource)
+            if "department" in leave_summary.columns:
+                leave_mask &= leave_summary["department"].astype(str).str.upper().str.strip().eq(str(resource_department).upper().strip())
+            resource_leave_hours = float(pd.to_numeric(leave_summary.loc[leave_mask, "Leave_Hours"], errors="coerce").fillna(0).sum())
+        total_special_leave_hours += resource_leave_hours
+        if resource_alloc.empty:
+            special_adjustment_rows.append({
+                "Resource": special_resource, "Department": resource_department,
+                "Processing Rule": "MANAGEMENT", "Project": "", "Cleaned Project Names": "",
+                "Allocation Hours": 0.0, "Leave Hours": round(resource_leave_hours, 2),
+                "Generated Actual Hours": 0.0, "Adjustment Factor": 0.0,
+                "Status": "No allocation available"
+            })
+            continue
+        resource_group = resource_alloc.groupby(["Project", "Cleaned Project Names", "Department"], as_index=False).agg({"Hours": "sum", "FTE": "sum"})
+        total_alloc_hours = float(resource_group["Hours"].sum())
+        adjusted_total = max(total_alloc_hours - resource_leave_hours, 0.0)
+        factor = adjusted_total / total_alloc_hours if total_alloc_hours else 0.0
+        resource_group["Adjusted Hours"] = resource_group["Hours"] * factor
+        for _, alloc_row in resource_group.iterrows():
+            clean_project = norm(alloc_row["Cleaned Project Names"])
+            generated_hours = round(float(alloc_row["Adjusted Hours"]), 2)
+            department = str(alloc_row["Department"] or resource_department)
+            special_adjustment_rows.append({
+                "Resource": special_resource, "Department": department,
+                "Processing Rule": "MANAGEMENT", "Project": norm(alloc_row["Project"]),
+                "Cleaned Project Names": clean_project,
+                "Allocation Hours": round(float(alloc_row["Hours"]), 2),
+                "Leave Hours": round(resource_leave_hours, 2),
+                "Generated Actual Hours": generated_hours,
+                "Adjustment Factor": factor,
+                "Status": "Generated from allocation less leave"
+            })
+            if abs(generated_hours) < 1e-12:
                 continue
             row = {
                 "Month": month,
-                "Member": "management",
-                "Project": norm(r["Project"]),
+                "Member": special_resource,
+                "Project": norm(alloc_row["Project"]),
                 "Cleaned Project Names": clean_project,
                 "Department": department,
                 "BU": bu_lookup.get(clean_project, ""),
-                "Time spent": round(hours, 2),
-                "Original Time spent": round(float(r["Original Management Hours"]), 2),
-                "Removed Nonworking Hours": round(float(r["Original Management Hours"]) - hours, 2),
-                "Key": "MANAGEMENT|" + clean_project.upper() + "|" + department.upper(),
-                "Source": "Management from Allocation - Leave Adjusted",
+                "Time spent": generated_hours,
+                "Original Time spent": round(float(alloc_row["Hours"]), 2),
+                "Removed Nonworking Hours": round(float(alloc_row["Hours"]) - generated_hours, 2),
+                "Key": special_resource.upper() + "|" + clean_project.upper() + "|" + department.upper(),
+                "Source": "Special Rule: Allocation - Leave Adjusted",
+                "Processing Rule": "MANAGEMENT",
             }
             for c in kept:
                 row[c] = 0.0
             rows.append(row)
-
+    mgmt_adjustment = pd.DataFrame(special_adjustment_rows)
     detail = pd.DataFrame(rows)
     issues = pd.DataFrame(issues)
     excluded = pd.DataFrame(excluded)
     if detail.empty:
         grouped = pd.DataFrame()
     else:
-        group_cols = ["Month", "Member", "Project", "Cleaned Project Names", "Department", "BU", "Key", "Source"]
+        group_cols = ["Month", "Member", "Project", "Cleaned Project Names", "Department", "BU", "Key", "Source", "Processing Rule"]
         agg = {"Time spent": "sum", "Original Time spent": "sum", "Removed Nonworking Hours": "sum"}
         agg.update({c: "sum" for c in kept})
         grouped = detail.groupby(group_cols, as_index=False).agg(agg)
@@ -238,7 +262,7 @@ def clean_tp(raw, month, reporting_year, alloc_clean, leave_summary, res_map, de
         {"Check": "Holiday columns removed", "Value": len(rem_holiday)},
         {"Check": "Holiday dates", "Value": ", ".join(sorted(holidays)) if holidays else "None"},
         {"Check": "Recalculate Time spent", "Value": recalc},
-        {"Check": "Management leave hours deducted", "Value": round(total_mgmt_leave_hours, 2)},
+        {"Check": "Special-rule leave hours deducted", "Value": round(total_special_leave_hours, 2)},
     ])
     return grouped, detail, issues, excluded, summary, validation, mgmt_adjustment, removed
 
