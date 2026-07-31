@@ -121,7 +121,7 @@ with tab_upload:
                 recognition_error = " | ".join(f"{r.dataset}: {', '.join(r.missing_required)}" for r in invalid)
                 st.error("Some input fields could not be identified. Open Input details below.")
             else:
-                res_map_base, dept_map_base, alloc_prj_map_base, tp_prj_map_base, map_used, res_df, dept_df, alloc_prj_df, tp_prj_df = _cached_load_maps(map_file.getvalue())
+                res_map_base, dept_map_base, alloc_prj_map_base, tp_prj_map_base, processing_rules_base, map_used, res_df, dept_df, alloc_prj_df, tp_prj_df, processing_rules_df = _cached_load_maps(map_file.getvalue())
                 recognition_by_dataset = {r.dataset: r for r in recognition_results}
                 raw_alloc_pre = load_recognized_dataframe(alloc_file, recognition_by_dataset["Allocation"])
                 raw_tp_pre = load_recognized_dataframe(tp_file, recognition_by_dataset["Team Planner"])
@@ -167,8 +167,9 @@ with tab_upload:
                 preflight = {
                     "res_map": res_map_base, "dept_map": dept_map_base,
                     "alloc_prj_map": alloc_prj_map_base, "tp_prj_map": tp_prj_map_base,
-                    "map_used": map_used, "res_df": res_df, "dept_df": dept_df,
-                    "alloc_prj_df": alloc_prj_df, "tp_prj_df": tp_prj_df,
+                    "processing_rules": processing_rules_base,
+                    "map_used": map_used, "processing_rules_df": preflight.get("processing_rules_df", pd.DataFrame()), "res_df": res_df, "dept_df": dept_df,
+                    "alloc_prj_df": alloc_prj_df, "tp_prj_df": tp_prj_df, "processing_rules_df": processing_rules_df,
                     "raw_alloc": raw_alloc_pre, "raw_tp": raw_tp_pre, "raw_leave": raw_leave_pre,
                     "mapping_copy_audit": mapping_copy_audit,
                 }
@@ -203,7 +204,8 @@ with tab_upload:
 
             alloc_clean, alloc_detail, alloc_issues, alloc_excl, alloc_summary = clean_allocation(raw_alloc, month, int(working_days), res_map, dept_map, alloc_prj_map)
             leave_clean, leave_summary, mgmt_leave, leave_pivot, leave_issues, leave_excl, leave_validation = clean_leave(raw_leave, month, int(reporting_year), res_map, dept_map, HOURS_PER_DAY)
-            tp_clean, tp_detail, tp_issues, tp_excl, tp_summary, tp_validation, mgmt_adjustment, removed_dates = clean_tp(raw_tp, month, int(reporting_year), alloc_clean, leave_summary, res_map, dept_map, tp_prj_map, set(st.session_state.holiday_dates), recalc_tp)
+            processing_rules = preflight.get("processing_rules", {})
+            tp_clean, tp_detail, tp_issues, tp_excl, tp_summary, tp_validation, mgmt_adjustment, removed_dates = clean_tp(raw_tp, month, int(reporting_year), alloc_clean, leave_summary, res_map, dept_map, tp_prj_map, set(st.session_state.holiday_dates), recalc_tp, processing_rules=processing_rules)
 
             safety_validation, critical_failures = validate_mapping_coverage(alloc_clean, alloc_detail, tp_clean, int(working_days))
             if critical_failures:
@@ -218,11 +220,11 @@ with tab_upload:
             if "manual verification adjustment" not in project_options:
                 project_options.append("manual verification adjustment")
             issue_df = create_initial_issues(tp_clean, leave_summary, month, int(working_days), float(tolerance), project_options)
-            zero_hours_df = build_zero_hours_review(raw_tp, month, res_map, dept_map, alloc_clean, leave_summary, int(working_days))
+            zero_hours_df = build_zero_hours_review(raw_tp, month, res_map, dept_map, alloc_clean, leave_summary, int(working_days), processing_rules=processing_rules)
 
             st.session_state.processed = {
                 "res_df": res_df, "dept_df": dept_df, "alloc_prj_df": alloc_prj_df, "tp_prj_df": tp_prj_df,
-                "map_used": map_used,
+                "map_used": map_used, "processing_rules_df": preflight.get("processing_rules_df", pd.DataFrame()),
                 "alloc_clean": alloc_clean, "alloc_detail": alloc_detail, "alloc_issues": alloc_issues, "alloc_excl": alloc_excl, "alloc_summary": alloc_summary,
                 "leave_clean": leave_clean, "leave_summary": leave_summary, "mgmt_leave": mgmt_leave, "leave_pivot": leave_pivot, "leave_issues": leave_issues, "leave_excl": leave_excl, "leave_validation": leave_validation,
                 "tp_clean": tp_clean, "tp_detail": tp_detail, "tp_issues": tp_issues, "tp_excl": tp_excl, "tp_summary": tp_summary, "tp_validation": tp_validation, "mgmt_adjustment": mgmt_adjustment, "removed_dates": removed_dates,
@@ -259,7 +261,7 @@ with tab_workbench:
             st.dataframe(data.get("safety_validation", pd.DataFrame()), use_container_width=True, hide_index=True)
 
         st.subheader("Zero Hours Team Planner Review")
-        st.caption("Confirm this section first. Kept zero-hour allocated resources will move into Hours Adjustment. Removed zero-hour resources will be excluded from comparison. Generated management rows remain protected.")
+        st.caption("Confirm this section first. Kept zero-hour allocated resources will move into Hours Adjustment. Removed zero-hour resources will be excluded from comparison. Special-rule generated rows are handled automatically and do not appear in this review.")
         zero_current = st.session_state.get("zero_hours_df", data.get("zero_hours_df", pd.DataFrame())).copy()
         zero_confirmed = st.session_state.get("zero_hours_confirmed", False)
         zero_kept, zero_removed = split_zero_hours(zero_current)
@@ -498,11 +500,11 @@ with tab_workbench:
 
         with st.expander("Resolved / Accepted Issues", expanded=False):
             st.dataframe(resolved_df, use_container_width=True)
-        with st.expander("Management Adjustment", expanded=False):
+        with st.expander("Special Rule Adjustment", expanded=False):
             st.dataframe(data["mgmt_adjustment"], use_container_width=True)
-        with st.expander("Raw management rows excluded from Team Planner", expanded=False):
+        with st.expander("Raw special-rule rows excluded from Team Planner", expanded=False):
             if not data["tp_excl"].empty and "Reason" in data["tp_excl"].columns:
-                st.dataframe(data["tp_excl"][data["tp_excl"]["Reason"].astype(str).str.contains("management", case=False, na=False)], use_container_width=True)
+                st.dataframe(data["tp_excl"][data["tp_excl"]["Reason"].astype(str).str.contains("special|allocation after individual leave", case=False, na=False, regex=True)], use_container_width=True)
             else:
                 st.dataframe(pd.DataFrame(), use_container_width=True)
 
@@ -746,7 +748,8 @@ with tab_workbench:
             "Zero_Hours_Kept": split_zero_hours(st.session_state.get("zero_hours_df", data.get("zero_hours_df", pd.DataFrame())))[0],
             "Zero_Hours_Removed": split_zero_hours(st.session_state.get("zero_hours_df", data.get("zero_hours_df", pd.DataFrame())))[1],
             "Leave_Summary_Final": leave_summary_final,
-            "Management_Adjustment": data["mgmt_adjustment"],
+            "Special_Rule_Adjustment": data["mgmt_adjustment"],
+            "Resource_Processing_Rules": data.get("processing_rules_df", pd.DataFrame()),
             "TP_Removed_Date_Columns": data["removed_dates"],
             "Mapping_Validation": data["map_used"],
             "Mapping_Review_Decisions": data.get("mapping_review", pd.DataFrame()),
